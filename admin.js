@@ -1311,3 +1311,101 @@ async function load() {
 load();
 
 })();
+async function bookingAction(action, id) {
+  if (
+    action === 'delete' &&
+    !confirm('Ștergi definitiv această programare?')
+  ) return;
+
+  const { data: b, error: readError } = await db
+    .from('bookings')
+    .select('*')
+    .eq('id', id)
+    .single();
+
+  if (readError) {
+    msg('Nu am putut găsi programarea: ' + readError.message, 'error');
+    return;
+  }
+
+  if (action === 'delete') {
+    const { error } = await db
+      .from('bookings')
+      .delete()
+      .eq('id', id);
+
+    if (error) {
+      msg('Nu am putut șterge programarea: ' + error.message, 'error');
+      return;
+    }
+
+    if (b.google_event_id) {
+      await deleteGoogleEvent(b.google_event_id);
+    }
+
+    msg('Programarea a fost ștearsă.', 'success');
+    await loadBookings();
+    return;
+  }
+
+  const newStatus =
+    action === 'confirm' ? 'confirmed' : 'cancelled';
+
+  const { error } = await db
+    .from('bookings')
+    .update({ status: newStatus })
+    .eq('id', id);
+
+  if (error) {
+    msg('Nu am putut actualiza programarea: ' + error.message, 'error');
+    return;
+  }
+
+  // EMAIL DE CONFIRMARE SAU ANULARE
+  let emailMessage = '';
+
+  const { data: emailData, error: emailError } =
+    await db.functions.invoke('quik-worker', {
+      body: {
+        action: 'status',
+        booking_id: id,
+        status: newStatus
+      }
+    });
+
+  if (emailError || emailData?.error || !emailData?.success) {
+    console.error('Eroare trimitere email:', emailError || emailData);
+    emailMessage = ' Emailul către clientă nu a putut fi trimis.';
+  } else {
+    emailMessage = ' Emailul către clientă a fost trimis.';
+  }
+
+  // GOOGLE CALENDAR
+  if (newStatus === 'confirmed') {
+    if (googleToken && b.google_event_id == null) {
+      const eventId = await createGoogleEvent(b);
+
+      if (eventId) {
+        await db.from('bookings')
+          .update({ google_event_id: eventId })
+          .eq('id', id);
+      }
+    }
+  } else if (newStatus === 'cancelled' && b.google_event_id) {
+    await deleteGoogleEvent(b.google_event_id);
+
+    await db.from('bookings')
+      .update({ google_event_id: null })
+      .eq('id', id);
+  }
+
+  msg(
+    (newStatus === 'confirmed'
+      ? 'Programarea a fost confirmată.'
+      : 'Programarea a fost anulată.') + emailMessage,
+    emailMessage.includes('nu a putut') ? 'error' : 'success'
+  );
+
+  await loadBookings();
+}
+
